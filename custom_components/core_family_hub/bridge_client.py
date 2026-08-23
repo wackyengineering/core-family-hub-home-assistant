@@ -108,6 +108,30 @@ class CoreBridgeClient:
             }
         )
 
+    async def async_reconcile(
+        self,
+        state_cursor: int,
+        home_assistant_version: str,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Refresh liveness and claim all durable bridge work in one request."""
+        response = await self._request(
+            {
+                "action": "reconcile",
+                "stateCursor": state_cursor,
+                "homeAssistantVersion": home_assistant_version,
+            }
+        )
+        commands = response.get("commands", [])
+        requests = response.get("requests", [])
+        candidates = response.get("candidates", [])
+        if not isinstance(commands, list) or not isinstance(requests, list) or not isinstance(candidates, list):
+            raise CoreBridgeError("CORE bridge returned invalid reconciliation work")
+        return {
+            "commands": commands,
+            "requests": requests,
+            "candidates": candidates,
+        }
+
     async def async_sync(
         self,
         entities: list[dict[str, Any]],

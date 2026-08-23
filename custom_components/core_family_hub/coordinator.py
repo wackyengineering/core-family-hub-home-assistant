@@ -20,10 +20,10 @@ from .command_policy import UnsafeCommand, validate_command
 from .const import (
     COMMAND_PULL_LIMIT,
     CAMERA_REQUEST_PULL_LIMIT,
-    CONNECTED_COMMAND_POLL_SECONDS,
-    FALLBACK_COMMAND_POLL_SECONDS,
-    HEARTBEAT_SECONDS,
+    DISCONNECTED_RECOVERY_SECONDS,
+    FULL_STATE_RECONCILIATION_SECONDS,
     MAX_STATE_BATCH,
+    RECONCILIATION_SECONDS,
     STARTUP_RECONCILIATION_SECONDS,
     STATE_BATCH_SECONDS,
     SUPPORTED_DOMAINS,
@@ -43,8 +43,7 @@ class CoreBridgeRuntime:
         self.entry_id = entry_id
         self.client = client
         self._stop = asyncio.Event()
-        self._command_wakeup = asyncio.Event()
-        self._camera_wakeup = asyncio.Event()
+        self._bridge_wakeup = asyncio.Event()
         self._realtime_ready = asyncio.Event()
         self._state_wakeup = asyncio.Event()
         self._sync_lock = asyncio.Lock()
@@ -73,17 +72,15 @@ class CoreBridgeRuntime:
             raise
         self._tasks = [
             self.hass.async_create_task(self._state_worker()),
-            self.hass.async_create_task(self._command_worker()),
-            self.hass.async_create_task(self._camera_worker()),
-            self.hass.async_create_task(self._heartbeat_worker()),
+            self.hass.async_create_task(self._bridge_work_worker()),
             self.hass.async_create_task(self._realtime_worker()),
             self.hass.async_create_task(self._startup_reconciliation_worker()),
         ]
+        self._bridge_wakeup.set()
 
     async def async_stop(self) -> None:
         self._stop.set()
-        self._command_wakeup.set()
-        self._camera_wakeup.set()
+        self._bridge_wakeup.set()
         self._state_wakeup.set()
         if self._unsub_state:
             self._unsub_state()
@@ -140,18 +137,23 @@ class CoreBridgeRuntime:
             await self._save_store()
 
     async def _startup_reconciliation_worker(self) -> None:
-        """Refresh once after other Home Assistant integrations finish loading."""
+        """Refresh after startup and daily to recover missed entity changes."""
         try:
             await asyncio.wait_for(self._stop.wait(), STARTUP_RECONCILIATION_SECONDS)
             return
         except TimeoutError:
             pass
-        try:
-            await self._async_full_sync()
-        except CoreBridgeAuthenticationError:
-            return
-        except CoreBridgeError as err:
-            _LOGGER.warning("Could not reconcile CORE entity state after startup: %s", err)
+        while not self._stop.is_set():
+            try:
+                await self._async_full_sync()
+            except CoreBridgeAuthenticationError:
+                return
+            except CoreBridgeError as err:
+                _LOGGER.warning("Could not reconcile CORE entity state: %s", err)
+            try:
+                await asyncio.wait_for(self._stop.wait(), FULL_STATE_RECONCILIATION_SECONDS)
+            except TimeoutError:
+                pass
 
     @callback
     def _state_changed(self, event: Event) -> None:
@@ -187,72 +189,55 @@ class CoreBridgeRuntime:
                 await asyncio.sleep(5)
                 self._state_wakeup.set()
 
-    async def _command_worker(self) -> None:
+    async def _bridge_work_worker(self) -> None:
+        """Claim queued work after a Realtime wake-up or bounded reconciliation."""
+        retry_seconds = 30
         while not self._stop.is_set():
             try:
-                poll_seconds = (
-                    CONNECTED_COMMAND_POLL_SECONDS
+                reconcile_seconds = (
+                    RECONCILIATION_SECONDS
                     if self._realtime_ready.is_set()
-                    else FALLBACK_COMMAND_POLL_SECONDS
+                    else DISCONNECTED_RECOVERY_SECONDS
                 )
-                await asyncio.wait_for(self._command_wakeup.wait(), poll_seconds)
+                await asyncio.wait_for(self._bridge_wakeup.wait(), reconcile_seconds)
             except TimeoutError:
                 pass
-            self._command_wakeup.clear()
+            self._bridge_wakeup.clear()
             try:
                 while not self._stop.is_set():
-                    commands = await self.client.async_pull_commands()
+                    work = await self.client.async_reconcile(self._cursor, HOME_ASSISTANT_VERSION)
+                    commands = work["commands"]
+                    camera_requests = work["requests"]
+                    camera_candidates = work["candidates"]
                     for command in commands:
                         await self._execute_command(command)
-                    if len(commands) < COMMAND_PULL_LIMIT:
-                        break
-            except CoreBridgeAuthenticationError:
-                _LOGGER.error("CORE connector was revoked; re-pair the integration")
-                return
-            except CoreBridgeError as err:
-                _LOGGER.warning("Could not retrieve CORE commands: %s", err)
-            except Exception as err:  # Keep one malformed provider response from stopping the worker.
-                _LOGGER.exception("Unexpected CORE command worker failure: %s", err)
-
-    async def _camera_worker(self) -> None:
-        """Process camera signaling independently from device commands.
-
-        Camera negotiation has a short browser timeout. A slow Home Assistant
-        service call or an unexpected command-provider error must not prevent
-        the companion from claiming a queued camera offer while heartbeats
-        continue normally.
-        """
-        while not self._stop.is_set():
-            try:
-                poll_seconds = (
-                    CONNECTED_COMMAND_POLL_SECONDS
-                    if self._realtime_ready.is_set()
-                    else FALLBACK_COMMAND_POLL_SECONDS
-                )
-                await asyncio.wait_for(self._camera_wakeup.wait(), poll_seconds)
-            except TimeoutError:
-                pass
-            self._camera_wakeup.clear()
-            try:
-                while not self._stop.is_set():
-                    camera_work = await self.client.async_pull_camera_work()
-                    camera_requests = camera_work["requests"]
-                    camera_candidates = camera_work["candidates"]
                     for camera_request in camera_requests:
                         await self._execute_camera_request(camera_request)
                     await self._execute_camera_candidates(camera_candidates)
                     if (
-                        len(camera_requests) < CAMERA_REQUEST_PULL_LIMIT
+                        len(commands) < COMMAND_PULL_LIMIT
+                        and len(camera_requests) < CAMERA_REQUEST_PULL_LIMIT
                         and len(camera_candidates) < 25
                     ):
                         break
+                retry_seconds = 30
             except CoreBridgeAuthenticationError:
                 _LOGGER.error("CORE connector was revoked; re-pair the integration")
                 return
             except CoreBridgeError as err:
-                _LOGGER.warning("Could not retrieve CORE camera work: %s", err)
-            except Exception as err:  # Camera integrations expose provider-specific failures.
-                _LOGGER.exception("Unexpected CORE camera worker failure: %s", err)
+                _LOGGER.warning("Could not reconcile CORE bridge work: %s", err)
+                try:
+                    await asyncio.wait_for(self._stop.wait(), retry_seconds)
+                except TimeoutError:
+                    self._bridge_wakeup.set()
+                retry_seconds = min(retry_seconds * 2, DISCONNECTED_RECOVERY_SECONDS)
+            except Exception as err:  # Provider integrations expose integration-specific failures.
+                _LOGGER.exception("Unexpected CORE bridge worker failure: %s", err)
+                try:
+                    await asyncio.wait_for(self._stop.wait(), retry_seconds)
+                except TimeoutError:
+                    self._bridge_wakeup.set()
+                retry_seconds = min(retry_seconds * 2, DISCONNECTED_RECOVERY_SECONDS)
 
     async def _send_camera_signal(self, session_id: str, message: dict[str, Any]) -> None:
         lock = self._camera_signal_locks.setdefault(session_id, asyncio.Lock())
@@ -377,19 +362,6 @@ class CoreBridgeRuntime:
         while len(self._executed) > 500:
             self._executed.pop(next(iter(self._executed)))
 
-    async def _heartbeat_worker(self) -> None:
-        while not self._stop.is_set():
-            try:
-                await self.client.async_heartbeat(self._cursor, HOME_ASSISTANT_VERSION)
-            except CoreBridgeAuthenticationError:
-                return
-            except CoreBridgeError as err:
-                _LOGGER.warning("CORE heartbeat failed: %s", err)
-            try:
-                await asyncio.wait_for(self._stop.wait(), HEARTBEAT_SECONDS)
-            except TimeoutError:
-                pass
-
     async def _realtime_worker(self) -> None:
         delay = 1
         while not self._stop.is_set():
@@ -405,19 +377,16 @@ class CoreBridgeRuntime:
                 if self._stop.is_set():
                     return
                 _LOGGER.debug("CORE realtime wake-up disconnected: %s", err)
-                self._command_wakeup.set()
-                self._camera_wakeup.set()
+                self._bridge_wakeup.set()
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 60)
 
     async def _wake_commands(self) -> None:
-        self._command_wakeup.set()
-        self._camera_wakeup.set()
+        self._bridge_wakeup.set()
 
     async def _mark_realtime_ready(self) -> None:
         self._realtime_ready.set()
-        self._command_wakeup.set()
-        self._camera_wakeup.set()
+        self._bridge_wakeup.set()
 
     async def _save_store(self) -> None:
         await self._store.async_save({"cursor": self._cursor, "executed": self._executed})
