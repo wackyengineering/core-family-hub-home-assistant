@@ -27,6 +27,8 @@ from .const import (
     STARTUP_RECONCILIATION_SECONDS,
     STATE_BATCH_SECONDS,
     SUPPORTED_DOMAINS,
+    TELEMETRY_BATCH_SECONDS,
+    TELEMETRY_DOMAINS,
 )
 from .entity_payload import state_to_payload
 from .entity_filter import entity_category_value, should_sync_entity
@@ -46,8 +48,11 @@ class CoreBridgeRuntime:
         self._bridge_wakeup = asyncio.Event()
         self._realtime_ready = asyncio.Event()
         self._state_wakeup = asyncio.Event()
+        self._telemetry_wakeup = asyncio.Event()
         self._sync_lock = asyncio.Lock()
         self._pending_states: dict[str, State] = {}
+        self._pending_telemetry_states: dict[str, State] = {}
+        self._last_synced_payloads: dict[str, dict[str, Any]] = {}
         self._tasks: list[asyncio.Task[Any]] = []
         self._unsub_state: Callable[[], None] | None = None
         self._cursor = 0
@@ -71,7 +76,20 @@ class CoreBridgeRuntime:
             self._unsub_state = None
             raise
         self._tasks = [
-            self.hass.async_create_task(self._state_worker()),
+            self.hass.async_create_task(
+                self._state_worker(
+                    self._pending_states,
+                    self._state_wakeup,
+                    STATE_BATCH_SECONDS,
+                )
+            ),
+            self.hass.async_create_task(
+                self._state_worker(
+                    self._pending_telemetry_states,
+                    self._telemetry_wakeup,
+                    TELEMETRY_BATCH_SECONDS,
+                )
+            ),
             self.hass.async_create_task(self._bridge_work_worker()),
             self.hass.async_create_task(self._realtime_worker()),
             self.hass.async_create_task(self._startup_reconciliation_worker()),
@@ -82,6 +100,7 @@ class CoreBridgeRuntime:
         self._stop.set()
         self._bridge_wakeup.set()
         self._state_wakeup.set()
+        self._telemetry_wakeup.set()
         if self._unsub_state:
             self._unsub_state()
         for task in self._tasks:
@@ -124,16 +143,24 @@ class CoreBridgeRuntime:
                 if state.domain in SUPPORTED_DOMAINS
                 if (payload := self._payload_for_state(state)) is not None
             ]
+            changed_payloads = [
+                payload
+                for payload in payloads
+                if self._last_synced_payloads.get(payload["entityId"]) != payload
+            ]
             self._cursor += 1
             snapshot_entity_ids = [payload["entityId"] for payload in payloads]
-            for offset in range(0, len(payloads) or 1, MAX_STATE_BATCH):
-                chunk = payloads[offset : offset + MAX_STATE_BATCH]
+            for offset in range(0, len(changed_payloads) or 1, MAX_STATE_BATCH):
+                chunk = changed_payloads[offset : offset + MAX_STATE_BATCH]
                 await self.client.async_sync(
                     chunk,
                     self._cursor,
-                    full_snapshot=offset + MAX_STATE_BATCH >= len(payloads),
-                    snapshot_entity_ids=snapshot_entity_ids if offset + MAX_STATE_BATCH >= len(payloads) else None,
+                    full_snapshot=offset + MAX_STATE_BATCH >= len(changed_payloads),
+                    snapshot_entity_ids=snapshot_entity_ids if offset + MAX_STATE_BATCH >= len(changed_payloads) else None,
                 )
+            self._last_synced_payloads = {
+                payload["entityId"]: payload for payload in payloads
+            }
             await self._save_store()
 
     async def _startup_reconciliation_worker(self) -> None:
@@ -163,31 +190,63 @@ class CoreBridgeRuntime:
         entity_registry = er.async_get(self.hass)
         if not should_sync_entity(state, entity_registry.async_get(state.entity_id)):
             return
+        payload = self._payload_for_state(state)
+        if payload is None or self._last_synced_payloads.get(state.entity_id) == payload:
+            return
+        if state.domain in TELEMETRY_DOMAINS:
+            self._pending_telemetry_states[state.entity_id] = state
+            self._telemetry_wakeup.set()
+            return
         self._pending_states[state.entity_id] = state
         self._state_wakeup.set()
 
-    async def _state_worker(self) -> None:
+    async def _state_worker(
+        self,
+        pending_states: dict[str, State],
+        wakeup: asyncio.Event,
+        batch_seconds: float,
+    ) -> None:
         while not self._stop.is_set():
-            await self._state_wakeup.wait()
-            self._state_wakeup.clear()
-            await asyncio.sleep(STATE_BATCH_SECONDS)
-            states = take_pending_batch(self._pending_states, MAX_STATE_BATCH)
-            payloads = [payload for state in states if (payload := self._payload_for_state(state)) is not None]
+            await wakeup.wait()
+            wakeup.clear()
+            await asyncio.sleep(batch_seconds)
+            queued_states = take_pending_batch(pending_states, MAX_STATE_BATCH)
+            # Always send the newest state from Home Assistant. A change can
+            # arrive while a full sync or failed request is in flight, and the
+            # queued State object may already be stale by the time this worker
+            # acquires the sync lock.
+            states = [
+                current
+                for queued in queued_states
+                if (current := self.hass.states.get(queued.entity_id)) is not None
+            ]
+            payloads = [
+                payload
+                for state in states
+                if (payload := self._payload_for_state(state)) is not None
+                if self._last_synced_payloads.get(state.entity_id) != payload
+            ]
             if not payloads:
+                if pending_states:
+                    wakeup.set()
                 continue
             try:
                 async with self._sync_lock:
                     self._cursor += 1
                     await self.client.async_sync(payloads, self._cursor)
+                    for payload in payloads:
+                        self._last_synced_payloads[payload["entityId"]] = payload
                     await self._save_store()
-                if self._pending_states:
-                    self._state_wakeup.set()
+                if pending_states:
+                    wakeup.set()
             except CoreBridgeError as err:
                 _LOGGER.warning("Could not synchronize CORE entity state: %s", err)
                 for state in states:
-                    self._pending_states[state.entity_id] = state
+                    # Preserve a newer event that may have been queued while
+                    # this request was awaiting its response.
+                    pending_states.setdefault(state.entity_id, state)
                 await asyncio.sleep(5)
-                self._state_wakeup.set()
+                wakeup.set()
 
     async def _bridge_work_worker(self) -> None:
         """Claim queued work after a Realtime wake-up or bounded reconciliation."""
