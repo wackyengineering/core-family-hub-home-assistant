@@ -22,7 +22,11 @@ FULL_STATE_RECONCILIATION_SECONDS = 24 * 60 * 60
 COMMAND_PULL_LIMIT = 25
 CAMERA_REQUEST_PULL_LIMIT = 5
 STATE_BATCH_SECONDS = 0.75
-TELEMETRY_BATCH_SECONDS = 15
+# Ordinary sensor telemetry does not need sub-minute fidelity in a family
+# dashboard. State changes remain event-driven, but a one-minute coalescing
+# window sends only the newest value for each sensor and keeps controls/alerts
+# on the separate low-latency worker above.
+TELEMETRY_BATCH_SECONDS = 60
 STARTUP_RECONCILIATION_SECONDS = 10
 MAX_STATE_BATCH = 500
 
