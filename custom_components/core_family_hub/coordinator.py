@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from datetime import datetime, timezone
 import logging
 from typing import Any
 
@@ -58,6 +59,7 @@ class CoreBridgeRuntime:
         self._cursor = 0
         self._executed: dict[str, dict[str, Any]] = {}
         self._camera_sessions: dict[str, str] = {}
+        self._camera_deadlines: dict[str, asyncio.TimerHandle] = {}
         self._camera_signal_locks: dict[str, asyncio.Lock] = {}
         self._store = Store(hass, STORE_VERSION, f"core_family_hub.{entry_id}")
 
@@ -103,17 +105,54 @@ class CoreBridgeRuntime:
         self._telemetry_wakeup.set()
         if self._unsub_state:
             self._unsub_state()
+            self._unsub_state = None
         for task in self._tasks:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
-        for session_id, entity_id in list(self._camera_sessions.items()):
+        for session_id in tuple(self._camera_sessions):
+            self._close_camera(session_id)
+        await self._save_store()
+
+    def _close_camera(self, session_id: str) -> None:
+        deadline = self._camera_deadlines.pop(session_id, None)
+        if deadline:
+            deadline.cancel()
+        self._camera_signal_locks.pop(session_id, None)
+        entity_id = self._camera_sessions.pop(session_id, None)
+        if entity_id:
             try:
                 get_camera_from_entity_id(self.hass, entity_id).close_webrtc_session(session_id)
-            except Exception:  # The camera may already have been removed.
-                pass
-        self._camera_sessions.clear()
-        self._camera_signal_locks.clear()
-        await self._save_store()
+            except Exception as err:  # Providers can disappear during shutdown.
+                _LOGGER.warning("Could not close CORE camera session %s: %s", session_id, err)
+
+    def _set_camera_deadline(self, session_id: str, expires_at: Any) -> bool:
+        try:
+            expiry = datetime.fromisoformat(str(expires_at).replace("Z", "+00:00"))
+            remaining = (expiry - datetime.now(timezone.utc)).total_seconds()
+        except (TypeError, ValueError, OverflowError):
+            remaining = 0
+        if remaining <= 0:
+            self._close_camera(session_id)
+            return False
+        previous = self._camera_deadlines.pop(session_id, None)
+        if previous:
+            previous.cancel()
+        self._camera_deadlines[session_id] = asyncio.get_running_loop().call_later(
+            remaining, self._close_camera, session_id
+        )
+        return True
+
+    def _connector_revoked(self) -> None:
+        _LOGGER.error("CORE connector was revoked; re-pair the integration")
+        self._stop.set()
+        self._bridge_wakeup.set()
+        self._state_wakeup.set()
+        self._telemetry_wakeup.set()
+        for session_id in tuple(self._camera_sessions):
+            self._close_camera(session_id)
+        if self._unsub_state:
+            self._unsub_state()
+            self._unsub_state = None
 
     def _registries(self) -> tuple[Any, Any, Any]:
         return er.async_get(self.hass), dr.async_get(self.hass), ar.async_get(self.hass)
@@ -174,6 +213,7 @@ class CoreBridgeRuntime:
             try:
                 await self._async_full_sync()
             except CoreBridgeAuthenticationError:
+                self._connector_revoked()
                 return
             except CoreBridgeError as err:
                 _LOGGER.warning("Could not reconcile CORE entity state: %s", err)
@@ -209,6 +249,8 @@ class CoreBridgeRuntime:
         while not self._stop.is_set():
             await wakeup.wait()
             wakeup.clear()
+            if self._stop.is_set():
+                return
             await asyncio.sleep(batch_seconds)
             queued_states = take_pending_batch(pending_states, MAX_STATE_BATCH)
             # Always send the newest state from Home Assistant. A change can
@@ -239,6 +281,9 @@ class CoreBridgeRuntime:
                     await self._save_store()
                 if pending_states:
                     wakeup.set()
+            except CoreBridgeAuthenticationError:
+                self._connector_revoked()
+                return
             except CoreBridgeError as err:
                 _LOGGER.warning("Could not synchronize CORE entity state: %s", err)
                 for state in states:
@@ -258,19 +303,31 @@ class CoreBridgeRuntime:
                     if self._realtime_ready.is_set()
                     else DISCONNECTED_RECOVERY_SECONDS
                 )
+                if self._camera_sessions:
+                    reconcile_seconds = min(reconcile_seconds, 30)
                 await asyncio.wait_for(self._bridge_wakeup.wait(), reconcile_seconds)
             except TimeoutError:
                 pass
             self._bridge_wakeup.clear()
             try:
                 while not self._stop.is_set():
-                    work = await self.client.async_reconcile(self._cursor, HOME_ASSISTANT_VERSION)
+                    session_ids = tuple(self._camera_sessions)
+                    work = await self.client.async_reconcile(self._cursor, HOME_ASSISTANT_VERSION, session_ids)
+                    if self._stop.is_set():
+                        return
+                    if "cameraLeases" in work:
+                        leases = {row["id"]: row.get("expiresAt") for row in work["cameraLeases"]}
+                        for session_id in session_ids:
+                            if session_id in self._camera_sessions:
+                                self._set_camera_deadline(session_id, leases.get(session_id))
                     commands = work["commands"]
                     camera_requests = work["requests"]
                     camera_candidates = work["candidates"]
                     for command in commands:
                         await self._execute_command(command)
                     for camera_request in camera_requests:
+                        if self._stop.is_set():
+                            return
                         await self._execute_camera_request(camera_request)
                     await self._execute_camera_candidates(camera_candidates)
                     if (
@@ -281,7 +338,7 @@ class CoreBridgeRuntime:
                         break
                 retry_seconds = 30
             except CoreBridgeAuthenticationError:
-                _LOGGER.error("CORE connector was revoked; re-pair the integration")
+                self._connector_revoked()
                 return
             except CoreBridgeError as err:
                 _LOGGER.warning("Could not reconcile CORE bridge work: %s", err)
@@ -303,6 +360,8 @@ class CoreBridgeRuntime:
         async with lock:
             try:
                 await self.client.async_send_camera_signals(session_id, [message])
+            except CoreBridgeAuthenticationError:
+                self._connector_revoked()
             except CoreBridgeError as err:
                 _LOGGER.warning("Could not forward CORE camera signal %s: %s", session_id, err)
 
@@ -315,9 +374,7 @@ class CoreBridgeRuntime:
                 raise ValueError("Camera session request is invalid")
             camera = get_camera_from_entity_id(self.hass, entity_id)
             if action == "close":
-                camera.close_webrtc_session(session_id)
-                self._camera_sessions.pop(session_id, None)
-                self._camera_signal_locks.pop(session_id, None)
+                self._close_camera(session_id)
                 await self.client.async_send_camera_signals(
                     session_id,
                     [{"type": "error", "code": "session_closed", "message": "Camera session closed"}],
@@ -330,18 +387,30 @@ class CoreBridgeRuntime:
             state = self.hass.states.get(entity_id)
             if state is None or state.state == "unavailable":
                 raise ValueError("Camera is unavailable in Home Assistant")
+            if session_id in self._camera_sessions:
+                return
+            if len(self._camera_sessions) >= 12:
+                raise ValueError("Household camera session limit reached")
             self._camera_sessions[session_id] = entity_id
+            if not self._set_camera_deadline(session_id, raw_request.get("expiresAt")):
+                raise ValueError("Camera session expired")
 
             @callback
             def send_message(message: Any) -> None:
+                if session_id not in self._camera_sessions:
+                    return
                 self.hass.async_create_task(
                     self._send_camera_signal(session_id, message.as_dict()),
                     f"CORE camera signal {session_id}",
                 )
 
             await camera.async_handle_async_webrtc_offer(offer, session_id, send_message)
+            if session_id not in self._camera_sessions:
+                camera.close_webrtc_session(session_id)
+        except CoreBridgeAuthenticationError:
+            self._connector_revoked()
         except Exception as err:  # Camera providers expose integration-specific errors.
-            self._camera_sessions.pop(session_id, None)
+            self._close_camera(session_id)
             message = str(err)[:500] or "Home Assistant could not start this camera"
             _LOGGER.warning("CORE camera session %s failed: %s", session_id, message)
             if session_id:
@@ -350,6 +419,8 @@ class CoreBridgeRuntime:
                         session_id,
                         [{"type": "error", "code": "webrtc_failed", "message": message}],
                     )
+                except CoreBridgeAuthenticationError:
+                    self._connector_revoked()
                 except CoreBridgeError as acknowledge_error:
                     _LOGGER.warning("Could not report CORE camera failure %s: %s", session_id, acknowledge_error)
 
@@ -380,42 +451,30 @@ class CoreBridgeRuntime:
 
     async def _execute_command(self, raw_command: dict[str, Any]) -> None:
         command_id = str(raw_command.get("id") or "")
-        if command_id in self._executed:
-            previous = self._executed[command_id]
-            await self.client.async_acknowledge(command_id, bool(previous["success"]), previous.get("result"), previous.get("errorCode"), previous.get("errorMessage"))
-            return
-        try:
-            command = validate_command(raw_command)
-            await self.hass.services.async_call(
-                command.domain,
-                command.service,
-                command.service_data,
-                blocking=True,
-            )
-            observed = self.hass.states.get(command.service_data["entity_id"])
-            result = {
-                "serviceAcknowledged": True,
-                "observedState": observed.state if observed else None,
-            }
-            record = {"success": True, "result": result}
-            self._executed[command.command_id] = record
-            self._trim_executed()
-            await self._save_store()
-            await self.client.async_acknowledge(command.command_id, True, result)
-        except UnsafeCommand as err:
-            record = {"success": False, "errorCode": "unsafe_command", "errorMessage": str(err)}
+        record = self._executed.get(command_id)
+        if record is None:
+            try:
+                command = validate_command(raw_command)
+                await self.hass.services.async_call(
+                    command.domain, command.service, command.service_data, blocking=True
+                )
+            except UnsafeCommand as err:
+                record = {"success": False, "errorCode": "unsafe_command", "errorMessage": str(err)}
+            except Exception as err:  # Home Assistant service exceptions vary by integration.
+                _LOGGER.warning("CORE command %s failed: %s", command_id, err)
+                record = {"success": False, "errorCode": "service_failed", "errorMessage": str(err)[:500]}
+            else:
+                observed = self.hass.states.get(command.service_data["entity_id"])
+                record = {"success": True, "result": {
+                    "serviceAcknowledged": True, "observedState": observed.state if observed else None,
+                }}
             self._executed[command_id] = record
             self._trim_executed()
-            await self._save_store()
-            await self.client.async_acknowledge(command_id, False, error_code="unsafe_command", error_message=str(err))
-        except Exception as err:  # Home Assistant service exceptions vary by integration.
-            _LOGGER.warning("CORE command %s failed: %s", command_id, err)
-            message = str(err)[:500]
-            record = {"success": False, "errorCode": "service_failed", "errorMessage": message}
-            self._executed[command_id] = record
-            self._trim_executed()
-            await self._save_store()
-            await self.client.async_acknowledge(command_id, False, error_code="service_failed", error_message=message)
+        # Redelivery after a failed save or ACK must reuse the execution result.
+        await self._save_store()
+        await self.client.async_acknowledge(
+            command_id, record["success"], record.get("result"), record.get("errorCode"), record.get("errorMessage")
+        )
 
     def _trim_executed(self) -> None:
         while len(self._executed) > 500:

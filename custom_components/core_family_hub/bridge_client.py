@@ -112,11 +112,13 @@ class CoreBridgeClient:
         self,
         state_cursor: int,
         home_assistant_version: str,
+        camera_session_ids: tuple[str, ...] = (),
     ) -> dict[str, list[dict[str, Any]]]:
         """Refresh liveness and claim all durable bridge work in one request."""
         response = await self._request(
             {
                 "action": "reconcile",
+                **({"cameraSessionIds": list(camera_session_ids)} if camera_session_ids else {}),
                 "stateCursor": state_cursor,
                 "homeAssistantVersion": home_assistant_version,
             }
@@ -126,7 +128,11 @@ class CoreBridgeClient:
         candidates = response.get("candidates", [])
         if not isinstance(commands, list) or not isinstance(requests, list) or not isinstance(candidates, list):
             raise CoreBridgeError("CORE bridge returned invalid reconciliation work")
+        leases = response.get("cameraLeases")
+        if leases is not None and not isinstance(leases, list):
+            raise CoreBridgeError("CORE bridge returned invalid camera leases")
         return {
+            **({"cameraLeases": leases} if leases is not None else {}),
             "commands": commands,
             "requests": requests,
             "candidates": candidates,
