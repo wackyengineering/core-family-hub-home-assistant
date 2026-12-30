@@ -38,6 +38,15 @@ _LOGGER = logging.getLogger(__name__)
 STORE_VERSION = 1
 
 
+def _command_has_expired(command: dict[str, Any]) -> bool:
+    """The queue supplies an absolute deadline for each individual action."""
+    try:
+        expiry = datetime.fromisoformat(str(command.get("expires_at")).replace("Z", "+00:00"))
+        return expiry <= datetime.now(timezone.utc)
+    except (TypeError, ValueError, OverflowError):
+        return True
+
+
 class CoreBridgeRuntime:
     """Maintain one outbound companion connection."""
 
@@ -324,6 +333,8 @@ class CoreBridgeRuntime:
                     camera_requests = work["requests"]
                     camera_candidates = work["candidates"]
                     for command in commands:
+                        if self._stop.is_set():
+                            return
                         await self._execute_command(command)
                     for camera_request in camera_requests:
                         if self._stop.is_set():
@@ -452,6 +463,16 @@ class CoreBridgeRuntime:
     async def _execute_command(self, raw_command: dict[str, Any]) -> None:
         command_id = str(raw_command.get("id") or "")
         record = self._executed.get(command_id)
+        # A previous service in the claimed batch may have taken the remainder
+        # of this command's lease. Preserve a cached result for ACK retries.
+        if record is None and _command_has_expired(raw_command):
+            record = {
+                "success": False,
+                "errorCode": "command_expired",
+                "errorMessage": "Command expired before execution",
+            }
+            self._executed[command_id] = record
+            self._trim_executed()
         if record is None:
             try:
                 command = validate_command(raw_command)
