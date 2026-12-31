@@ -33,6 +33,11 @@ are disabled or hidden in Home Assistant stay local and are not sent to CORE.
 Owners decide which primary entities CORE may show or control and whether a safe
 entity may be controlled from a shared display.
 
+Version 0.2.8 groups ordinary sensor readings and binary sensors hidden in CORE
+into one-minute updates. Device controls, camera requests, visible binary
+sensors and safety alerts keep their existing fast updates. After upgrading,
+restart Home Assistant. Your existing pairing carries over.
+
 Some device integrations do not correctly identify their internal settings as
 configuration entities. CORE applies a narrow fallback for recognized Auto-off,
 Auto-update, status LED, sleep-mode, and lock-setting switches so those helpers

@@ -15,10 +15,21 @@ from homeassistant.helpers import area_registry as ar, device_registry as dr, en
 from homeassistant.helpers.storage import Store
 from webrtc_models import RTCIceCandidateInit
 
-from .batching import take_pending_batch
-from .bridge_client import CoreBridgeAuthenticationError, CoreBridgeClient, CoreBridgeError
+from .batching import (
+    fast_binary_sensor_ids,
+    should_batch_binary_sensor,
+    state_batch_delay,
+    take_pending_batch,
+)
+from .bridge_client import (
+    CoreBridgeAuthenticationError,
+    CoreBridgeClient,
+    CoreBridgeError,
+    CoreBridgePayloadTooLargeError,
+)
 from .command_policy import UnsafeCommand, validate_command
 from .const import (
+    BRIDGE_RETRY_CAP_SECONDS,
     COMMAND_PULL_LIMIT,
     CAMERA_REQUEST_PULL_LIMIT,
     DISCONNECTED_RECOVERY_SECONDS,
@@ -27,9 +38,11 @@ from .const import (
     RECONCILIATION_SECONDS,
     STARTUP_RECONCILIATION_SECONDS,
     STATE_BATCH_SECONDS,
+    STATE_RETRY_CAP_SECONDS,
     SUPPORTED_DOMAINS,
     TELEMETRY_BATCH_SECONDS,
     TELEMETRY_DOMAINS,
+    TELEMETRY_RETRY_CAP_SECONDS,
 )
 from .entity_payload import state_to_payload
 from .entity_filter import entity_category_value, should_sync_entity
@@ -62,6 +75,8 @@ class CoreBridgeRuntime:
         self._sync_lock = asyncio.Lock()
         self._pending_states: dict[str, State] = {}
         self._pending_telemetry_states: dict[str, State] = {}
+        self._fast_binary_sensor_ids: frozenset[str] | None = None
+        self._selection_request = 0
         self._last_synced_payloads: dict[str, dict[str, Any]] = {}
         self._tasks: list[asyncio.Task[Any]] = []
         self._unsub_state: Callable[[], None] | None = None
@@ -92,6 +107,7 @@ class CoreBridgeRuntime:
                     self._pending_states,
                     self._state_wakeup,
                     STATE_BATCH_SECONDS,
+                    STATE_RETRY_CAP_SECONDS,
                 )
             ),
             self.hass.async_create_task(
@@ -99,6 +115,7 @@ class CoreBridgeRuntime:
                     self._pending_telemetry_states,
                     self._telemetry_wakeup,
                     TELEMETRY_BATCH_SECONDS,
+                    TELEMETRY_RETRY_CAP_SECONDS,
                 )
             ),
             self.hass.async_create_task(self._bridge_work_worker()),
@@ -183,6 +200,38 @@ class CoreBridgeRuntime:
             entity_category=entity_category_value(entity_entry),
         )
 
+    async def _sync_batch(
+        self, payloads: list[dict[str, Any]], snapshot_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Split only explicit size failures. Never send an incomplete inventory."""
+        # A lost response or a failed later chunk does not mean the server
+        # rolled back. Do not suppress a change back to the old value, or the
+        # return of an entity the server may already have retired. The caller
+        # restores these entries only after the whole upload succeeds.
+        for payload in payloads:
+            self._last_synced_payloads.pop(payload["entityId"], None)
+        if snapshot_ids is not None:
+            for missing_id in self._last_synced_payloads.keys() - set(snapshot_ids):
+                del self._last_synced_payloads[missing_id]
+        try:
+            return await self.client.async_sync(
+                payloads,
+                self._cursor,
+                full_snapshot=snapshot_ids is not None,
+                snapshot_entity_ids=snapshot_ids,
+            )
+        except CoreBridgePayloadTooLargeError:
+            if snapshot_ids is not None and payloads:
+                # A large inventory and the last batch may fit separately.
+                # Never trim IDs to make the deletion check fit.
+                await self._sync_batch(payloads)
+                return await self._sync_batch([], snapshot_ids)
+            if len(payloads) <= 1:
+                raise
+            middle = len(payloads) // 2
+            await self._sync_batch(payloads[:middle])
+            return await self._sync_batch(payloads[middle:])
+
     async def _async_full_sync(self) -> None:
         async with self._sync_lock:
             payloads = [
@@ -200,12 +249,13 @@ class CoreBridgeRuntime:
             snapshot_entity_ids = [payload["entityId"] for payload in payloads]
             for offset in range(0, len(changed_payloads) or 1, MAX_STATE_BATCH):
                 chunk = changed_payloads[offset : offset + MAX_STATE_BATCH]
-                await self.client.async_sync(
-                    chunk,
-                    self._cursor,
-                    full_snapshot=offset + MAX_STATE_BATCH >= len(changed_payloads),
-                    snapshot_entity_ids=snapshot_entity_ids if offset + MAX_STATE_BATCH >= len(changed_payloads) else None,
-                )
+                if offset + MAX_STATE_BATCH < len(changed_payloads):
+                    await self._sync_batch(chunk)
+                    continue
+                self._selection_request += 1
+                request = self._selection_request
+                result = await self._sync_batch(chunk, snapshot_entity_ids)
+                self._apply_selection(request, result)
             self._last_synced_payloads = {
                 payload["entityId"]: payload for payload in payloads
             }
@@ -240,67 +290,106 @@ class CoreBridgeRuntime:
         if not should_sync_entity(state, entity_registry.async_get(state.entity_id)):
             return
         payload = self._payload_for_state(state)
-        if payload is None or self._last_synced_payloads.get(state.entity_id) == payload:
+        if payload is None:
             return
-        if state.domain in TELEMETRY_DOMAINS:
-            self._pending_telemetry_states[state.entity_id] = state
-            self._telemetry_wakeup.set()
+        # A change during an upload can revert to the previous cached value.
+        # Let the worker compare it with the newly acknowledged state.
+        if not self._sync_lock.locked() and self._last_synced_payloads.get(state.entity_id) == payload:
             return
-        self._pending_states[state.entity_id] = state
-        self._state_wakeup.set()
+        self._queue_state(state)
+
+    def _apply_selection(self, request: int, result: dict[str, Any]) -> None:
+        # A settings wake-up may race an older full snapshot. Do not let a
+        # late response demote a sensor that has just been enabled.
+        if request != self._selection_request:
+            return
+        selected = fast_binary_sensor_ids(result.get("fastBinarySensorIds"))
+        if selected == self._fast_binary_sensor_ids:
+            return
+        self._fast_binary_sensor_ids = selected
+        for state in (*self._pending_states.values(), *self._pending_telemetry_states.values()):
+            if state.domain == "binary_sensor":
+                self._queue_state(state)
+
+    def _queue_state(self, state: State, *, retry: bool = False) -> None:
+        if state.domain in TELEMETRY_DOMAINS or (
+            state.domain == "binary_sensor"
+            and should_batch_binary_sensor(
+                state.entity_id, state.attributes.get("device_class"), self._fast_binary_sensor_ids
+            )
+        ):
+            pending_states, wakeup = self._pending_telemetry_states, self._telemetry_wakeup
+            other = self._pending_states
+        else:
+            pending_states, wakeup = self._pending_states, self._state_wakeup
+            other = self._pending_telemetry_states
+        if retry:
+            # Keep a newer event even if its device class or priority changed.
+            if state.entity_id in other:
+                return
+            pending_states.setdefault(state.entity_id, state)
+        else:
+            other.pop(state.entity_id, None)
+            pending_states[state.entity_id] = state
+        wakeup.set()
 
     async def _state_worker(
         self,
         pending_states: dict[str, State],
         wakeup: asyncio.Event,
         batch_seconds: float,
+        retry_cap: float,
     ) -> None:
+        failures = 0
         while not self._stop.is_set():
             await wakeup.wait()
-            wakeup.clear()
             if self._stop.is_set():
                 return
-            await asyncio.sleep(batch_seconds)
-            queued_states = take_pending_batch(pending_states, MAX_STATE_BATCH)
-            # Always send the newest state from Home Assistant. A change can
-            # arrive while a full sync or failed request is in flight, and the
-            # queued State object may already be stale by the time this worker
-            # acquires the sync lock.
-            states = [
-                current
-                for queued in queued_states
-                if (current := self.hass.states.get(queued.entity_id)) is not None
-            ]
-            payloads = [
-                payload
-                for state in states
-                if (payload := self._payload_for_state(state)) is not None
-                if self._last_synced_payloads.get(state.entity_id) != payload
-            ]
-            if not payloads:
-                if pending_states:
-                    wakeup.set()
-                continue
+            # Each queue backs off independently. New events still coalesce,
+            # but cannot bypass the delay or block commands and camera work.
+            try:
+                await asyncio.wait_for(self._stop.wait(), state_batch_delay(batch_seconds, failures, retry_cap))
+                return
+            except TimeoutError:
+                pass
             try:
                 async with self._sync_lock:
+                    if self._stop.is_set():
+                        return
+                    wakeup.clear()
+                    queued_states = take_pending_batch(pending_states, MAX_STATE_BATCH)
+                    if pending_states:
+                        wakeup.set()
+                    # Resolve the latest values *after* any concurrent snapshot
+                    # or upload has acknowledged its batch.
+                    states = [
+                        current
+                        for queued in queued_states
+                        if (current := self.hass.states.get(queued.entity_id)) is not None
+                    ]
+                    payloads = [
+                        payload
+                        for state in states
+                        if (payload := self._payload_for_state(state)) is not None
+                        if self._last_synced_payloads.get(state.entity_id) != payload
+                    ]
+                    if not payloads:
+                        failures = 0
+                        continue
                     self._cursor += 1
-                    await self.client.async_sync(payloads, self._cursor)
+                    await self._sync_batch(payloads)
+                    failures = 0
                     for payload in payloads:
                         self._last_synced_payloads[payload["entityId"]] = payload
                     await self._save_store()
-                if pending_states:
-                    wakeup.set()
             except CoreBridgeAuthenticationError:
                 self._connector_revoked()
                 return
             except CoreBridgeError as err:
                 _LOGGER.warning("Could not synchronize CORE entity state: %s", err)
+                failures += 1
                 for state in states:
-                    # Preserve a newer event that may have been queued while
-                    # this request was awaiting its response.
-                    pending_states.setdefault(state.entity_id, state)
-                await asyncio.sleep(5)
-                wakeup.set()
+                    self._queue_state(state, retry=True)
 
     async def _bridge_work_worker(self) -> None:
         """Claim queued work after a Realtime wake-up or bounded reconciliation."""
@@ -309,11 +398,9 @@ class CoreBridgeRuntime:
             try:
                 reconcile_seconds = (
                     RECONCILIATION_SECONDS
-                    if self._realtime_ready.is_set()
+                    if self._realtime_ready.is_set() and not self._camera_sessions
                     else DISCONNECTED_RECOVERY_SECONDS
                 )
-                if self._camera_sessions:
-                    reconcile_seconds = min(reconcile_seconds, 30)
                 await asyncio.wait_for(self._bridge_wakeup.wait(), reconcile_seconds)
             except TimeoutError:
                 pass
@@ -321,9 +408,12 @@ class CoreBridgeRuntime:
             try:
                 while not self._stop.is_set():
                     session_ids = tuple(self._camera_sessions)
+                    self._selection_request += 1
+                    request = self._selection_request
                     work = await self.client.async_reconcile(self._cursor, HOME_ASSISTANT_VERSION, session_ids)
                     if self._stop.is_set():
                         return
+                    self._apply_selection(request, work)
                     if "cameraLeases" in work:
                         leases = {row["id"]: row.get("expiresAt") for row in work["cameraLeases"]}
                         for session_id in session_ids:
@@ -348,23 +438,19 @@ class CoreBridgeRuntime:
                     ):
                         break
                 retry_seconds = 30
+                continue
             except CoreBridgeAuthenticationError:
                 self._connector_revoked()
                 return
             except CoreBridgeError as err:
                 _LOGGER.warning("Could not reconcile CORE bridge work: %s", err)
-                try:
-                    await asyncio.wait_for(self._stop.wait(), retry_seconds)
-                except TimeoutError:
-                    self._bridge_wakeup.set()
-                retry_seconds = min(retry_seconds * 2, DISCONNECTED_RECOVERY_SECONDS)
             except Exception as err:  # Provider integrations expose integration-specific failures.
                 _LOGGER.exception("Unexpected CORE bridge worker failure: %s", err)
-                try:
-                    await asyncio.wait_for(self._stop.wait(), retry_seconds)
-                except TimeoutError:
-                    self._bridge_wakeup.set()
-                retry_seconds = min(retry_seconds * 2, DISCONNECTED_RECOVERY_SECONDS)
+            try:
+                await asyncio.wait_for(self._stop.wait(), retry_seconds)
+            except TimeoutError:
+                self._bridge_wakeup.set()
+            retry_seconds = min(retry_seconds * 2, BRIDGE_RETRY_CAP_SECONDS)
 
     async def _send_camera_signal(self, session_id: str, message: dict[str, Any]) -> None:
         lock = self._camera_signal_locks.setdefault(session_id, asyncio.Lock())
@@ -516,7 +602,11 @@ class CoreBridgeRuntime:
                 if self._stop.is_set():
                     return
                 _LOGGER.debug("CORE realtime wake-up disconnected: %s", err)
-                self._bridge_wakeup.set()
+                # Switch from hourly to fallback reconciliation once. Failed
+                # socket retries are not requests for additional bridge work.
+                if self._realtime_ready.is_set():
+                    self._realtime_ready.clear()
+                    self._bridge_wakeup.set()
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 60)
 

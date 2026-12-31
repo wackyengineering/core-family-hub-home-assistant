@@ -16,6 +16,10 @@ class CoreBridgeAuthenticationError(CoreBridgeError):
     """The connector was revoked or is no longer valid."""
 
 
+class CoreBridgePayloadTooLargeError(CoreBridgeError):
+    """The gateway rejected the request body or URL size."""
+
+
 class CoreBridgeClient:
     """Small dependency-free client using Home Assistant's aiohttp session."""
 
@@ -51,6 +55,9 @@ class CoreBridgeClient:
                 headers=headers,
                 timeout=30,
             ) as response:
+                # Proxies frequently return a plain-text or HTML error page.
+                if response.status in (413, 414):
+                    raise CoreBridgePayloadTooLargeError(f"CORE bridge returned HTTP {response.status}")
                 try:
                     body = await response.json()
                 except (ValueError, json.JSONDecodeError):
@@ -113,7 +120,7 @@ class CoreBridgeClient:
         state_cursor: int,
         home_assistant_version: str,
         camera_session_ids: tuple[str, ...] = (),
-    ) -> dict[str, list[dict[str, Any]]]:
+    ) -> dict[str, Any]:
         """Refresh liveness and claim all durable bridge work in one request."""
         response = await self._request(
             {
@@ -133,6 +140,7 @@ class CoreBridgeClient:
             raise CoreBridgeError("CORE bridge returned invalid camera leases")
         return {
             **({"cameraLeases": leases} if leases is not None else {}),
+            "fastBinarySensorIds": response.get("fastBinarySensorIds"),
             "commands": commands,
             "requests": requests,
             "candidates": candidates,
