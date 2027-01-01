@@ -7,6 +7,9 @@ from collections.abc import Awaitable, Callable
 import json
 from typing import Any
 
+# Keep in sync with manifest.json without reading files on HA's event loop.
+COMPANION_VERSION = "0.2.10"
+
 
 class CoreBridgeError(Exception):
     """A recoverable CORE bridge error."""
@@ -51,7 +54,7 @@ class CoreBridgeClient:
         try:
             async with self._session.post(
                 self.bridge_url,
-                json=payload,
+                json={**payload, "companionVersion": COMPANION_VERSION},
                 headers=headers,
                 timeout=30,
             ) as response:
@@ -144,6 +147,7 @@ class CoreBridgeClient:
             raise CoreBridgeError("CORE bridge returned invalid camera leases")
         return {
             **({"cameraLeases": leases} if leases is not None else {}),
+            **({"syncPaused": response["syncPaused"]} if "syncPaused" in response else {}),
             "visibleEntityIds": response.get("visibleEntityIds"),
             "refreshEntityIds": response.get("refreshEntityIds"),
             "previewEntityIds": response.get("previewEntityIds"),

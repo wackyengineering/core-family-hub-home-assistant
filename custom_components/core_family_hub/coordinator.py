@@ -67,7 +67,10 @@ class CoreBridgeRuntime:
         self._realtime_ready = asyncio.Event()
         self._state_wakeup = asyncio.Event()
         self._telemetry_wakeup = asyncio.Event()
+        self._snapshot_wakeup = asyncio.Event()
         self._sync_lock = asyncio.Lock()
+        self._sync_paused = False
+        self._pause_generation = 0
         self._pending_states: dict[str, State] = {}
         self._pending_telemetry_states: dict[str, State] = {}
         self._visible_ids: frozenset[str] = frozenset()
@@ -93,9 +96,12 @@ class CoreBridgeRuntime:
         # retry setup without posting anything if negotiation fails.
         selection = await self.client.async_selection()
         visible = selection_ids(selection.get("visibleEntityIds"))
-        if visible is None:
+        if selection.get("syncPaused") is True:
+            self._pause_sync()
+        elif visible is None or selection.get("syncPaused", False) is not False:
             raise CoreBridgeError("CORE did not return a valid entity selection")
-        self._visible_ids = visible
+        else:
+            self._visible_ids = visible
         # Subscribe before the network snapshot so entities that finish loading
         # during startup cannot remain unavailable until their next manual state
         # change.
@@ -181,6 +187,7 @@ class CoreBridgeRuntime:
         self._state_wakeup.set()
         self._telemetry_wakeup.set()
         self._preview_wakeup.set()
+        self._snapshot_wakeup.set()
         for session_id in tuple(self._camera_sessions):
             self._close_camera(session_id)
         if self._unsub_state:
@@ -220,9 +227,49 @@ class CoreBridgeRuntime:
             return inventory_payload(payload)
         return payload
 
+    def _pause_sync(self) -> None:
+        """Discard stale readings while keeping the authenticated wake channel alive."""
+        if self._sync_paused:
+            return
+        self._sync_paused = True
+        self._pause_generation += 1
+        self._selection_request += 1
+        self._visible_ids = frozenset()
+        self._pending_states.clear()
+        self._pending_telemetry_states.clear()
+        self._refresh_ids.clear()
+        self._preview_ids.clear()
+        self._last_synced_payloads.clear()
+        self._state_wakeup.clear()
+        self._telemetry_wakeup.clear()
+        self._preview_wakeup.clear()
+        self._snapshot_wakeup.clear()
+
+    async def _post_states(self, payloads: list[dict[str, Any]], **options: Any) -> dict[str, Any] | None:
+        """A pause invalidates all in-flight batches, including split snapshots."""
+        if self._sync_paused or self._stop.is_set():
+            return None
+        generation = self._pause_generation
+        try:
+            result = await self.client.async_sync(payloads, self._cursor, **options)
+        except CoreBridgeAuthenticationError:
+            raise
+        except CoreBridgeError:
+            if generation != self._pause_generation:
+                return None
+            raise
+        if generation != self._pause_generation:
+            return None
+        if result.get("syncPaused") is True:
+            self._pause_sync()
+            # Recheck once in case a resume wake arrived ahead of this reply.
+            self._bridge_wakeup.set()
+            return None
+        return result
+
     async def _sync_batch(
         self, payloads: list[dict[str, Any]], snapshot_ids: list[str] | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | None:
         """Split only explicit size failures. Never send an incomplete inventory."""
         # An owner can hide a device while an earlier chunk is in flight.
         # Check every dispatch, including retries after a size rejection.
@@ -237,9 +284,8 @@ class CoreBridgeRuntime:
             for missing_id in self._last_synced_payloads.keys() - set(snapshot_ids):
                 del self._last_synced_payloads[missing_id]
         try:
-            return await self.client.async_sync(
+            return await self._post_states(
                 payloads,
-                self._cursor,
                 full_snapshot=snapshot_ids is not None,
                 snapshot_entity_ids=snapshot_ids,
             )
@@ -247,16 +293,20 @@ class CoreBridgeRuntime:
             if snapshot_ids is not None and payloads:
                 # A large inventory and the last batch may fit separately.
                 # Never trim IDs to make the deletion check fit.
-                await self._sync_batch(payloads)
+                if await self._sync_batch(payloads) is None:
+                    return None
                 return await self._sync_batch([], snapshot_ids)
             if len(payloads) <= 1:
                 raise
             middle = len(payloads) // 2
-            await self._sync_batch(payloads[:middle])
+            if await self._sync_batch(payloads[:middle]) is None:
+                return None
             return await self._sync_batch(payloads[middle:])
 
     async def _async_full_sync(self) -> None:
         async with self._sync_lock:
+            if self._sync_paused or self._stop.is_set():
+                return
             payloads = [
                 payload
                 for state in self.hass.states.async_all()
@@ -273,11 +323,14 @@ class CoreBridgeRuntime:
             for offset in range(0, len(changed_payloads) or 1, MAX_STATE_BATCH):
                 chunk = changed_payloads[offset : offset + MAX_STATE_BATCH]
                 if offset + MAX_STATE_BATCH < len(changed_payloads):
-                    await self._sync_batch(chunk)
+                    if await self._sync_batch(chunk) is None:
+                        return
                     continue
                 self._selection_request += 1
                 request = self._selection_request
                 result = await self._sync_batch(chunk, snapshot_entity_ids)
+                if result is None:
+                    return
                 self._apply_selection(request, result)
             self._last_synced_payloads = {
                 payload["entityId"]: self._respect_selection(payload) for payload in payloads
@@ -285,27 +338,35 @@ class CoreBridgeRuntime:
             await self._save_store()
 
     async def _startup_reconciliation_worker(self) -> None:
-        """Refresh after startup and daily to recover missed entity changes."""
-        try:
-            await asyncio.wait_for(self._stop.wait(), STARTUP_RECONCILIATION_SECONDS)
-            return
-        except TimeoutError:
-            pass
+        """Refresh after startup, daily and immediately on resume, off the command path."""
+        delay = STARTUP_RECONCILIATION_SECONDS
+        failures = 0
         while not self._stop.is_set():
             try:
+                await asyncio.wait_for(self._snapshot_wakeup.wait(), delay)
+            except TimeoutError:
+                pass
+            # A missed daily refresh can wait. A failed resume leaves even
+            # quiet, visible devices without a fresh reading until we retry.
+            resuming = self._snapshot_wakeup.is_set() or failures > 0
+            self._snapshot_wakeup.clear()
+            delay = FULL_STATE_RECONCILIATION_SECONDS
+            try:
                 await self._async_full_sync()
+                failures = 0
             except CoreBridgeAuthenticationError:
                 self._connector_revoked()
                 return
             except CoreBridgeError as err:
                 _LOGGER.warning("Could not reconcile CORE entity state: %s", err)
-            try:
-                await asyncio.wait_for(self._stop.wait(), FULL_STATE_RECONCILIATION_SECONDS)
-            except TimeoutError:
-                pass
+                if resuming:
+                    failures += 1
+                    delay = state_batch_delay(STARTUP_RECONCILIATION_SECONDS, failures, BRIDGE_RETRY_CAP_SECONDS)
 
     @callback
     def _state_changed(self, event: Event) -> None:
+        if self._sync_paused:
+            return
         state = event.data.get("new_state")
         if state is None or state.domain not in SUPPORTED_DOMAINS:
             return
@@ -322,9 +383,18 @@ class CoreBridgeRuntime:
         # A late snapshot must not undo a newer Settings wake-up.
         if request != self._selection_request:
             return
+        if result.get("syncPaused") is True:
+            self._pause_sync()
+            return
         selected = selection_ids(result.get("visibleEntityIds"))
         if selected is None:
             # Never broaden access or discard a valid selection on bad data.
+            return
+        if self._sync_paused:
+            if result.get("syncPaused") is False:
+                self._visible_ids = selected
+                self._sync_paused = False
+                self._snapshot_wakeup.set()
             return
         previous = self._visible_ids
         self._visible_ids = selected
@@ -410,11 +480,13 @@ class CoreBridgeRuntime:
                     self._refresh_ids.difference_update(refreshing)
                     self._cursor += 1
                     try:
-                        await self._sync_batch(payloads)
+                        result = await self._sync_batch(payloads)
                     except CoreBridgeError:
                         self._refresh_ids.update(refreshing & self._visible_ids)
                         raise
                     failures = 0
+                    if result is None:
+                        continue
                     for payload in payloads:
                         entity_id = payload["entityId"]
                         self._last_synced_payloads[entity_id] = self._respect_selection(payload)
@@ -433,7 +505,7 @@ class CoreBridgeRuntime:
         while not self._stop.is_set():
             await self._preview_wakeup.wait()
             self._preview_wakeup.clear()
-            while self._preview_ids and not self._stop.is_set():
+            while self._preview_ids and not self._sync_paused and not self._stop.is_set():
                 entity_id = self._preview_ids.pop()
                 if entity_id in self._visible_ids:
                     continue
@@ -444,7 +516,7 @@ class CoreBridgeRuntime:
                 try:
                     # Do not replace the metadata cache or subscribe to events.
                     # An expired request is also rejected by the database.
-                    await self.client.async_sync([{**payload, "syncMode": "preview"}], self._cursor)
+                    await self._post_states([{**payload, "syncMode": "preview"}])
                 except CoreBridgeAuthenticationError:
                     self._connector_revoked()
                     return
@@ -481,7 +553,7 @@ class CoreBridgeRuntime:
                     else:
                         self._apply_selection(request, work)
                         previews = selection_ids(work.get("previewEntityIds"))
-                        if previews is not None:
+                        if not self._sync_paused and previews is not None:
                             self._preview_ids = set(previews - self._visible_ids)
                             if self._preview_ids:
                                 self._preview_wakeup.set()
