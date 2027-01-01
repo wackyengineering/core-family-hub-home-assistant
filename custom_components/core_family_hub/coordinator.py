@@ -15,12 +15,7 @@ from homeassistant.helpers import area_registry as ar, device_registry as dr, en
 from homeassistant.helpers.storage import Store
 from webrtc_models import RTCIceCandidateInit
 
-from .batching import (
-    fast_binary_sensor_ids,
-    should_batch_binary_sensor,
-    state_batch_delay,
-    take_pending_batch,
-)
+from .batching import selection_ids, state_batch_delay, take_pending_batch
 from .bridge_client import (
     CoreBridgeAuthenticationError,
     CoreBridgeClient,
@@ -44,7 +39,7 @@ from .const import (
     TELEMETRY_DOMAINS,
     TELEMETRY_RETRY_CAP_SECONDS,
 )
-from .entity_payload import state_to_payload
+from .entity_payload import inventory_payload, state_to_payload
 from .entity_filter import entity_category_value, should_sync_entity
 
 _LOGGER = logging.getLogger(__name__)
@@ -75,7 +70,10 @@ class CoreBridgeRuntime:
         self._sync_lock = asyncio.Lock()
         self._pending_states: dict[str, State] = {}
         self._pending_telemetry_states: dict[str, State] = {}
-        self._fast_binary_sensor_ids: frozenset[str] | None = None
+        self._visible_ids: frozenset[str] = frozenset()
+        self._refresh_ids: set[str] = set()
+        self._preview_wakeup = asyncio.Event()
+        self._preview_ids: set[str] = set()
         self._selection_request = 0
         self._last_synced_payloads: dict[str, dict[str, Any]] = {}
         self._tasks: list[asyncio.Task[Any]] = []
@@ -91,6 +89,13 @@ class CoreBridgeRuntime:
         stored = await self._store.async_load() or {}
         self._cursor = int(stored.get("cursor", 0))
         self._executed = dict(stored.get("executed", {}))
+        # A pre-0.2.9 bridge cannot distinguish inventory from state. Let HA
+        # retry setup without posting anything if negotiation fails.
+        selection = await self.client.async_selection()
+        visible = selection_ids(selection.get("visibleEntityIds"))
+        if visible is None:
+            raise CoreBridgeError("CORE did not return a valid entity selection")
+        self._visible_ids = visible
         # Subscribe before the network snapshot so entities that finish loading
         # during startup cannot remain unavailable until their next manual state
         # change.
@@ -119,6 +124,7 @@ class CoreBridgeRuntime:
                 )
             ),
             self.hass.async_create_task(self._bridge_work_worker()),
+            self.hass.async_create_task(self._preview_worker()),
             self.hass.async_create_task(self._realtime_worker()),
             self.hass.async_create_task(self._startup_reconciliation_worker()),
         ]
@@ -174,6 +180,7 @@ class CoreBridgeRuntime:
         self._bridge_wakeup.set()
         self._state_wakeup.set()
         self._telemetry_wakeup.set()
+        self._preview_wakeup.set()
         for session_id in tuple(self._camera_sessions):
             self._close_camera(session_id)
         if self._unsub_state:
@@ -200,10 +207,26 @@ class CoreBridgeRuntime:
             entity_category=entity_category_value(entity_entry),
         )
 
+    def _sync_payload(self, state: State) -> dict[str, Any] | None:
+        payload = self._payload_for_state(state)
+        if payload is None:
+            return None
+        return self._respect_selection({**payload, "syncMode": "visible"})
+
+    def _respect_selection(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if payload.get("syncMode") == "visible" and (
+            payload["entityId"] not in self._visible_ids or payload.get("entityCategory") == "diagnostic"
+        ):
+            return inventory_payload(payload)
+        return payload
+
     async def _sync_batch(
         self, payloads: list[dict[str, Any]], snapshot_ids: list[str] | None = None,
     ) -> dict[str, Any]:
         """Split only explicit size failures. Never send an incomplete inventory."""
+        # An owner can hide a device while an earlier chunk is in flight.
+        # Check every dispatch, including retries after a size rejection.
+        payloads = [self._respect_selection(payload) for payload in payloads]
         # A lost response or a failed later chunk does not mean the server
         # rolled back. Do not suppress a change back to the old value, or the
         # return of an entity the server may already have retired. The caller
@@ -238,7 +261,7 @@ class CoreBridgeRuntime:
                 payload
                 for state in self.hass.states.async_all()
                 if state.domain in SUPPORTED_DOMAINS
-                if (payload := self._payload_for_state(state)) is not None
+                if (payload := self._sync_payload(state)) is not None
             ]
             changed_payloads = [
                 payload
@@ -257,7 +280,7 @@ class CoreBridgeRuntime:
                 result = await self._sync_batch(chunk, snapshot_entity_ids)
                 self._apply_selection(request, result)
             self._last_synced_payloads = {
-                payload["entityId"]: payload for payload in payloads
+                payload["entityId"]: self._respect_selection(payload) for payload in payloads
             }
             await self._save_store()
 
@@ -286,10 +309,7 @@ class CoreBridgeRuntime:
         state = event.data.get("new_state")
         if state is None or state.domain not in SUPPORTED_DOMAINS:
             return
-        entity_registry = er.async_get(self.hass)
-        if not should_sync_entity(state, entity_registry.async_get(state.entity_id)):
-            return
-        payload = self._payload_for_state(state)
+        payload = self._sync_payload(state)
         if payload is None:
             return
         # A change during an upload can revert to the previous cached value.
@@ -299,24 +319,33 @@ class CoreBridgeRuntime:
         self._queue_state(state)
 
     def _apply_selection(self, request: int, result: dict[str, Any]) -> None:
-        # A settings wake-up may race an older full snapshot. Do not let a
-        # late response demote a sensor that has just been enabled.
+        # A late snapshot must not undo a newer Settings wake-up.
         if request != self._selection_request:
             return
-        selected = fast_binary_sensor_ids(result.get("fastBinarySensorIds"))
-        if selected == self._fast_binary_sensor_ids:
+        selected = selection_ids(result.get("visibleEntityIds"))
+        if selected is None:
+            # Never broaden access or discard a valid selection on bad data.
             return
-        self._fast_binary_sensor_ids = selected
-        for state in (*self._pending_states.values(), *self._pending_telemetry_states.values()):
-            if state.domain == "binary_sensor":
+        previous = self._visible_ids
+        self._visible_ids = selected
+        for entity_id in previous - selected:
+            self._pending_states.pop(entity_id, None)
+            self._pending_telemetry_states.pop(entity_id, None)
+            self._refresh_ids.discard(entity_id)
+            if cached := self._last_synced_payloads.get(entity_id):
+                self._last_synced_payloads[entity_id] = inventory_payload(cached)
+
+        # The server also marks a rapid hide/show even when the selected IDs
+        # look identical. Fetch the value now, including for quiet sensors.
+        refresh = selection_ids(result.get("refreshEntityIds")) or frozenset()
+        for entity_id in (selected - previous) | (refresh & selected):
+            self._refresh_ids.add(entity_id)
+            if (state := self.hass.states.get(entity_id)) is not None:
                 self._queue_state(state)
 
     def _queue_state(self, state: State, *, retry: bool = False) -> None:
-        if state.domain in TELEMETRY_DOMAINS or (
-            state.domain == "binary_sensor"
-            and should_batch_binary_sensor(
-                state.entity_id, state.attributes.get("device_class"), self._fast_binary_sensor_ids
-            )
+        if state.entity_id not in self._visible_ids or (
+            state.domain in TELEMETRY_DOMAINS and state.entity_id not in self._refresh_ids
         ):
             pending_states, wakeup = self._pending_telemetry_states, self._telemetry_wakeup
             other = self._pending_states
@@ -370,17 +399,25 @@ class CoreBridgeRuntime:
                     payloads = [
                         payload
                         for state in states
-                        if (payload := self._payload_for_state(state)) is not None
-                        if self._last_synced_payloads.get(state.entity_id) != payload
+                        if (payload := self._sync_payload(state)) is not None
+                        if state.entity_id in self._refresh_ids
+                        or self._last_synced_payloads.get(state.entity_id) != payload
                     ]
                     if not payloads:
                         failures = 0
                         continue
+                    refreshing = self._refresh_ids.intersection(p["entityId"] for p in payloads)
+                    self._refresh_ids.difference_update(refreshing)
                     self._cursor += 1
-                    await self._sync_batch(payloads)
+                    try:
+                        await self._sync_batch(payloads)
+                    except CoreBridgeError:
+                        self._refresh_ids.update(refreshing & self._visible_ids)
+                        raise
                     failures = 0
                     for payload in payloads:
-                        self._last_synced_payloads[payload["entityId"]] = payload
+                        entity_id = payload["entityId"]
+                        self._last_synced_payloads[entity_id] = self._respect_selection(payload)
                     await self._save_store()
             except CoreBridgeAuthenticationError:
                 self._connector_revoked()
@@ -390,6 +427,29 @@ class CoreBridgeRuntime:
                 failures += 1
                 for state in states:
                     self._queue_state(state, retry=True)
+
+    async def _preview_worker(self) -> None:
+        """Answer explicit owner requests once, independently of the state queues."""
+        while not self._stop.is_set():
+            await self._preview_wakeup.wait()
+            self._preview_wakeup.clear()
+            while self._preview_ids and not self._stop.is_set():
+                entity_id = self._preview_ids.pop()
+                if entity_id in self._visible_ids:
+                    continue
+                state = self.hass.states.get(entity_id)
+                payload = self._payload_for_state(state) if state is not None else None
+                if payload is None or payload.get("entityCategory") is not None:
+                    continue
+                try:
+                    # Do not replace the metadata cache or subscribe to events.
+                    # An expired request is also rejected by the database.
+                    await self.client.async_sync([{**payload, "syncMode": "preview"}], self._cursor)
+                except CoreBridgeAuthenticationError:
+                    self._connector_revoked()
+                    return
+                except CoreBridgeError as err:
+                    _LOGGER.warning("Could not refresh CORE entity preview: %s", err)
 
     async def _bridge_work_worker(self) -> None:
         """Claim queued work after a Realtime wake-up or bounded reconciliation."""
@@ -413,7 +473,18 @@ class CoreBridgeRuntime:
                     work = await self.client.async_reconcile(self._cursor, HOME_ASSISTANT_VERSION, session_ids)
                     if self._stop.is_set():
                         return
-                    self._apply_selection(request, work)
+                    if request != self._selection_request:
+                        # A concurrent snapshot may have superseded this reply.
+                        # Pick up any outstanding refresh/preview on the next
+                        # iteration, after delivering already claimed commands.
+                        self._bridge_wakeup.set()
+                    else:
+                        self._apply_selection(request, work)
+                        previews = selection_ids(work.get("previewEntityIds"))
+                        if previews is not None:
+                            self._preview_ids = set(previews - self._visible_ids)
+                            if self._preview_ids:
+                                self._preview_wakeup.set()
                     if "cameraLeases" in work:
                         leases = {row["id"]: row.get("expiresAt") for row in work["cameraLeases"]}
                         for session_id in session_ids:

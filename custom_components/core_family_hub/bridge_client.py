@@ -115,6 +115,10 @@ class CoreBridgeClient:
             }
         )
 
+    async def async_selection(self) -> dict[str, Any]:
+        """Resolve the household selection before the first inventory upload."""
+        return await self._request({"action": "selection"})
+
     async def async_reconcile(
         self,
         state_cursor: int,
@@ -140,7 +144,9 @@ class CoreBridgeClient:
             raise CoreBridgeError("CORE bridge returned invalid camera leases")
         return {
             **({"cameraLeases": leases} if leases is not None else {}),
-            "fastBinarySensorIds": response.get("fastBinarySensorIds"),
+            "visibleEntityIds": response.get("visibleEntityIds"),
+            "refreshEntityIds": response.get("refreshEntityIds"),
+            "previewEntityIds": response.get("previewEntityIds"),
             "commands": commands,
             "requests": requests,
             "candidates": candidates,
@@ -223,7 +229,7 @@ class CoreBridgeClient:
         on_connected: Callable[[], Awaitable[None]],
         stop_event: asyncio.Event,
     ) -> None:
-        """Listen for public broadcasts containing only an opaque command ID."""
+        """Wake on a public signal with an optional opaque command ID."""
         if not self.realtime_url or not self.realtime_key or not self.wake_topic:
             raise CoreBridgeError("CORE realtime wake-up configuration is incomplete")
         socket_url = f"{self.realtime_url}?apikey={self.realtime_key}&vsn=1.0.0"

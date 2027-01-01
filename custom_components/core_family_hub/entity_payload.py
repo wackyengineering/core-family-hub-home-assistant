@@ -57,6 +57,21 @@ def _safe_value(value: Any) -> Any:
 _UNSAFE = object()
 
 
+def inventory_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Expose only stable discovery fields for an unselected entity."""
+    return {
+        **{key: payload[key] for key in (
+            "entityId", "registryEntityId", "registryDeviceId", "areaId", "areaName",
+            "entityCategory", "friendlyName",
+        ) if key in payload},
+        "attributes": {
+            key: value for key, value in payload.get("attributes", {}).items()
+            if key in {"device_class", "state_class", "unit_of_measurement"} and isinstance(value, str)
+        },
+        "syncMode": "inventory",
+    }
+
+
 def _iso(value: Any) -> str | None:
     if isinstance(value, datetime):
         return value.isoformat()

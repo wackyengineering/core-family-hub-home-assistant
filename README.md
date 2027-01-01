@@ -2,8 +2,7 @@
 
 This custom integration securely connects Home Assistant to
 [CORE Family Hub](https://core.wackyengineering.com). The companion makes an
-outbound connection; it does not require a public Home Assistant port or a Home
-Assistant access token in a browser.
+outbound connection. Your Home Assistant port and access token stay private.
 
 ## Install with HACS
 
@@ -25,18 +24,23 @@ services. HACS is recommended because it also manages updates.
 
 ## Supported devices
 
-The integration synchronizes primary lights, switches, fans, climate entities,
-sensors, binary sensors, covers, and scenes. Useful diagnostic telemetry is
-retained as read-only data for CORE insights, but it is not offered as a device
-the household can expose or control. Configuration entities and entities that
-are disabled or hidden in Home Assistant stay local and are not sent to CORE.
-Owners decide which primary entities CORE may show or control and whether a safe
-entity may be controlled from a shared display.
+Version 0.2.9 sends ongoing state updates only for entities marked visible in
+CORE. The integration supports lights, switches, fans, climate entities, sensors,
+binary sensors, cameras, covers and scenes. Each entity has its own visibility
+setting. You can show a camera and leave its motion detection hidden.
 
-Version 0.2.8 groups ordinary sensor readings and binary sensors hidden in CORE
-into one-minute updates. Device controls, camera requests, visible binary
-sensors and safety alerts keep their existing fast updates. After upgrading,
-restart Home Assistant. Your existing pairing carries over.
+In CORE, open Settings → Integrations → Home Assistant to choose what to show.
+CORE keeps a catalog of names, rooms, IDs and types so owners can find hidden
+entities. **Check status** requests one reading without enabling updates.
+Showing an entity requests its current state immediately. Control and shared
+display permissions remain separate. Visible controls, camera requests and
+binary alerts keep their fast updates. Ordinary visible sensor readings are
+grouped once a minute.
+
+Diagnostic entities appear only in the discovery count. Configuration entities
+and entities disabled or hidden in Home Assistant stay local.
+
+After upgrading, restart Home Assistant. Your existing pairing carries over.
 
 Some device integrations do not correctly identify their internal settings as
 configuration entities. CORE applies a narrow fallback for recognized Auto-off,

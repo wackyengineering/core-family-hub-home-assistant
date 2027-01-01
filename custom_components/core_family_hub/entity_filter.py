@@ -38,12 +38,11 @@ def entity_category_value(entity_entry: Any | None) -> str | None:
 
 
 def should_sync_entity(state: Any, entity_entry: Any | None = None) -> bool:
-    """Return whether a Home Assistant entity should leave the household.
+    """Return whether a Home Assistant entity belongs in the CORE catalog.
 
-    Home Assistant integrations commonly create configuration and diagnostic
-    entities alongside the primary device. CORE keeps useful read-only diagnostic
-    telemetry, but does not need firmware/configuration toggles or entities the
-    household already hid or disabled.
+    Diagnostics contribute metadata only. Configuration helpers and entities
+    already hidden or disabled in Home Assistant stay local. CORE separately
+    selects which catalog entries get live state.
     """
 
     entity_id = str(getattr(state, "entity_id", ""))
